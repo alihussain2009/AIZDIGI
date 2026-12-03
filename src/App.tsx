@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { Suspense, lazy, useState, useEffect } from 'react';
 import type {
   AdminAuditLog,
   AdminBillingOverview,
@@ -67,7 +67,9 @@ import { PublicLandingView } from './views/PublicLandingView';
 import { PublicPagesView } from './views/PublicPagesView';
 import { OnboardingView } from './views/OnboardingView';
 import { DashboardView } from './views/DashboardView';
-import { AdvisorView } from './views/AdvisorView';
+const AdvisorView = lazy(() =>
+  import('./views/AdvisorView').then((m) => ({ default: m.AdvisorView }))
+);
 import { GrowthPlanView } from './views/GrowthPlanView';
 import { MarketplaceView } from './views/MarketplaceView';
 import { HiringView } from './views/HiringView';
@@ -170,6 +172,28 @@ const EMPTY_FREELANCER_PROFILE: FreelancerProfile = {
   reviewCount: 0,
   bio: '',
 };
+
+const ADVISOR_STORAGE_PREFIX = 'aizdigi_advisor_sessions_';
+
+function clearAdvisorSessionStorage(keepAccountId?: string) {
+  if (typeof window === 'undefined') return;
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const k = window.sessionStorage.key(i);
+      if (k && k.startsWith(ADVISOR_STORAGE_PREFIX)) {
+        if (!keepAccountId || !k.includes(`_${keepAccountId}_`)) {
+          keysToRemove.push(k);
+        }
+      }
+    }
+    for (const key of keysToRemove) {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore restricted storage environments safely
+  }
+}
 
 export function App() {
   // Real authenticated session restored from /api/v1/auth/me (never auto-authenticated from mocks)
@@ -560,8 +584,69 @@ export function App() {
     }
   };
 
+  const handleCreateAdvisorGrowthAction = async (payload: {
+    title: string;
+    reason: string;
+    priority: 'High' | 'Medium' | 'Low';
+    serviceCategoryName?: string;
+  }) => {
+    const matchedCategory = payload.serviceCategoryName
+      ? categories.find(
+          (c) =>
+            c.name.toLowerCase() === payload.serviceCategoryName?.toLowerCase() ||
+            c.slug.toLowerCase() === payload.serviceCategoryName?.toLowerCase()
+        )
+      : undefined;
+
+    const res = await apiClient.createGrowthAction({
+      title: payload.title,
+      reason: payload.reason,
+      priority: payload.priority,
+      serviceCategoryId: matchedCategory?.id,
+      serviceCategoryName: matchedCategory?.name || payload.serviceCategoryName,
+      origin: 'AI Advisor Chat',
+    });
+    setGrowthActions((prev) => [res.action, ...prev]);
+    const anl = await apiClient.getBusinessAnalytics().catch(() => null);
+    if (anl) {
+      setKpis(anl.kpis);
+      setAnalyticsSummary(anl.summary);
+    }
+  };
+
+  const handleConsumeAdvisorUsage = async (): Promise<{
+    aiUsageCount: number;
+    aiUsageLimit: number;
+  }> => {
+    const usage = await apiClient.consumeAdvisorUsage();
+    setAiUsageCount(usage.aiUsageCount);
+    setAiUsageLimit(usage.aiUsageLimit);
+    setAdvisorGuidance((prev) =>
+      prev
+        ? {
+            ...prev,
+            aiUsageCount: usage.aiUsageCount,
+            aiUsageLimit: usage.aiUsageLimit,
+            planId: usage.planId,
+          }
+        : prev
+    );
+    return { aiUsageCount: usage.aiUsageCount, aiUsageLimit: usage.aiUsageLimit };
+  };
+
   const handleFindProfessionals = (catId?: string) => {
-    setSelectedCategoryId(catId);
+    if (!catId) {
+      setSelectedCategoryId(undefined);
+      handleNavigate('marketplace');
+      return;
+    }
+    const resolved = categories.find(
+      (c) =>
+        c.id === catId ||
+        c.slug.toLowerCase() === catId.toLowerCase() ||
+        c.name.toLowerCase() === catId.toLowerCase()
+    );
+    setSelectedCategoryId(resolved?.id || catId);
     handleNavigate('marketplace');
   };
 
@@ -1051,6 +1136,7 @@ export function App() {
   };
 
   const completeAuthSignIn = (session: AuthSessionResponse) => {
+    clearAdvisorSessionStorage(session.user.id);
     setCurrentAccount(session.user);
     if (session.business) {
       setBusinessProfile(session.business);
@@ -1074,6 +1160,7 @@ export function App() {
   };
 
   const handleLogout = async () => {
+    clearAdvisorSessionStorage();
     await apiClient.logout().catch(() => undefined);
     setCurrentAccount(GUEST_ACCOUNT);
     setBusinessProfile(EMPTY_BUSINESS_PROFILE);
@@ -1427,10 +1514,15 @@ export function App() {
         />
 
         <main
-          className={`flex-1 overflow-y-auto w-full min-w-0 ${currentRole === 'business' || currentRole === 'freelancer'
-            ? 'pb-20 lg:pb-8'
-            : 'pb-8'
-            }`}
+          className={`flex-1 w-full min-w-0 ${
+            activeView.startsWith('advisor')
+              ? 'overflow-hidden flex flex-col pb-14 lg:pb-0'
+              : `overflow-y-auto ${
+                  currentRole === 'business' || currentRole === 'freelancer'
+                    ? 'pb-20 lg:pb-8'
+                    : 'pb-8'
+                }`
+          }`}
         >
           {activeView === 'access-denied' || isUnauthorized ? (
             <AccessDeniedView
@@ -1482,19 +1574,30 @@ export function App() {
                 activeView === 'advisor-recommendation-detail' ||
                 activeView === 'advisor-context' ||
                 activeView === 'advisor-history') && (
-                  <AdvisorView
-                    profile={businessProfile}
-                    recommendations={recommendations}
-                    guidance={advisorGuidance}
-                    activeSubView={activeView}
-                    selectedRecommendationId={routeState.params.id}
-                    onAcceptRecommendation={handleAcceptRecommendation}
-                    onFindProfessionals={handleFindProfessionals}
-                    onNavigate={handleNavigate}
-                    onSaveProfile={handleSaveBusinessWorkspaceProfile}
-                    aiUsageCount={aiUsageCount}
-                    aiUsageLimit={aiUsageLimit}
-                  />
+                  <Suspense
+                    fallback={
+                      <div className="h-[calc(100vh-4.25rem)] flex items-center justify-center bg-page text-xs text-sectext">
+                        Loading AIZDIGI AI Advisor...
+                      </div>
+                    }
+                  >
+                    <AdvisorView
+                      accountId={currentAccount.id}
+                      profile={businessProfile}
+                      recommendations={recommendations}
+                      guidance={advisorGuidance}
+                      activeSubView={activeView}
+                      selectedRecommendationId={routeState.params.id}
+                      onAcceptRecommendation={handleAcceptRecommendation}
+                      onCreateGrowthAction={handleCreateAdvisorGrowthAction}
+                      onConsumeUsage={handleConsumeAdvisorUsage}
+                      onFindProfessionals={handleFindProfessionals}
+                      onNavigate={handleNavigate}
+                      onSaveProfile={handleSaveBusinessWorkspaceProfile}
+                      aiUsageCount={aiUsageCount}
+                      aiUsageLimit={aiUsageLimit}
+                    />
+                  </Suspense>
                 )}
 
               {/* Growth Plan Views (GROW-01, GROW-02) */}

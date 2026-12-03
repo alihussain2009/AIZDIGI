@@ -602,6 +602,13 @@ export interface AdvisorGuidanceResponse {
   recommendations: AIRecommendation[];
 }
 
+export interface AdvisorUsageConsumeResponse {
+  planId: SubscriptionPlanId;
+  aiUsageCount: number;
+  aiUsageLimit: number;
+  aiUsageMonth: string;
+}
+
 export interface AdminStaffInviteResult {
   email: string;
   role: 'ADMIN' | 'EXPERT';

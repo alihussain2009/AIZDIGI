@@ -225,6 +225,36 @@ describe('Prompt 3 Live MySQL Integration: Settings, Advisor, Growth Plan, Analy
     expect(Array.isArray(guidanceRes.body.recommendations)).toBe(true);
     expect(guidanceRes.body.recommendations.length).toBeGreaterThan(0);
 
+    // Non-business role cannot consume Advisor usage; business usage persists & enforces monthly cap
+    await pro1.agent
+      .post('/api/v1/advisor/usage')
+      .set('X-CSRF-Token', pro1.csrf)
+      .expect(403);
+
+    const usage1 = await biz1Agent
+      .post('/api/v1/advisor/usage')
+      .set('X-CSRF-Token', biz1Csrf)
+      .expect(201);
+    expect(usage1.body.aiUsageCount).toBe(1);
+    expect(usage1.body.aiUsageLimit).toBe(10);
+
+    const guidanceAfterUsage = await biz1Agent.get('/api/v1/advisor/guidance').expect(200);
+    expect(guidanceAfterUsage.body.aiUsageCount).toBe(1);
+
+    // Exhaust biz2 Free Plan allowance (10/10) and confirm 11th request fails with 429
+    for (let i = 1; i <= 10; i += 1) {
+      const u = await biz2.agent
+        .post('/api/v1/advisor/usage')
+        .set('X-CSRF-Token', biz2.csrf)
+        .expect(201);
+      expect(u.body.aiUsageCount).toBe(i);
+    }
+    const capped = await biz2.agent
+      .post('/api/v1/advisor/usage')
+      .set('X-CSRF-Token', biz2.csrf)
+      .expect(429);
+    expect(capped.body.error.code).toBe('AI_USAGE_LIMIT_REACHED');
+
     const firstRec = guidanceRes.body.recommendations[0];
     const growthCreate = await biz1Agent
       .post('/api/v1/businesses/me/growth-plan')

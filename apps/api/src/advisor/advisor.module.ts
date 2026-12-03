@@ -1,6 +1,17 @@
-import { Controller, Get, Injectable, Module, NotFoundException, UseGuards } from '@nestjs/common';
-import { PresenceLevel, UserRole } from '@prisma/client';
-import { PLAN_CATALOG, toFrontendPlanId } from '../billing/billing.module';
+import {
+  Controller,
+  Get,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Module,
+  NotFoundException,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
+import { PlanTier, PresenceLevel, SubscriptionStatus, UserRole } from '@prisma/client';
+import { currentMonthKey, PLAN_CATALOG, toFrontendPlanId } from '../billing/billing.module';
+import { CsrfGuard } from '../common/csrf.guard';
 import { CurrentUser, Roles, type SafeUserEntity } from '../common/decorators';
 import { RolesGuard } from '../common/roles.guard';
 import { SessionAuthGuard } from '../common/session-auth.guard';
@@ -135,16 +146,101 @@ export class AdvisorService {
       ],
     });
 
+    const month = currentMonthKey();
     const planId = business.subscription ? toFrontendPlanId(business.subscription.planId) : 'free';
     const planEntry = PLAN_CATALOG[planId];
+    const effectiveUsageCount =
+      business.subscription && business.subscription.aiUsageMonth === month
+        ? business.subscription.aiUsageCount
+        : 0;
 
     return {
       ...this.getProviderStatus(),
       planId,
-      aiUsageCount: business.subscription?.aiUsageCount ?? 0,
+      aiUsageCount: effectiveUsageCount,
       aiUsageLimit: planEntry.aiUsageLimit,
       recommendations: suggestions,
     };
+  }
+
+  async consumeUsage(user: SafeUserEntity) {
+    const business = await this.prisma.business.findUnique({
+      where: { ownerUserId: user.id },
+      select: { id: true },
+    });
+    if (!business) {
+      throw new NotFoundException({
+        code: 'BUSINESS_NOT_FOUND',
+        message: 'Business profile not found.',
+      });
+    }
+
+    const month = currentMonthKey();
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.businessSubscription.upsert({
+        where: { businessId: business.id },
+        create: {
+          businessId: business.id,
+          planId: PlanTier.FREE,
+          status: SubscriptionStatus.ACTIVE,
+          aiUsageCount: 0,
+          aiUsageMonth: month,
+        },
+        update: {},
+      });
+
+      // Perform monthly reset atomically only if stored month differs from current month
+      await tx.businessSubscription.updateMany({
+        where: {
+          businessId: business.id,
+          aiUsageMonth: { not: month },
+        },
+        data: {
+          aiUsageCount: 0,
+          aiUsageMonth: month,
+        },
+      });
+
+      const sub = await tx.businessSubscription.findUniqueOrThrow({
+        where: { businessId: business.id },
+      });
+
+      const planId = toFrontendPlanId(sub.planId);
+      const planEntry = PLAN_CATALOG[planId];
+
+      const updated = await tx.businessSubscription.updateMany({
+        where: {
+          id: sub.id,
+          aiUsageMonth: month,
+          aiUsageCount: { lt: planEntry.aiUsageLimit },
+        },
+        data: {
+          aiUsageCount: { increment: 1 },
+        },
+      });
+
+      const latest = await tx.businessSubscription.findUniqueOrThrow({
+        where: { id: sub.id },
+      });
+
+      if (updated.count === 0) {
+        throw new HttpException(
+          {
+            code: 'AI_USAGE_LIMIT_REACHED',
+            message: `Monthly AI Advisor allowance reached (${latest.aiUsageCount}/${planEntry.aiUsageLimit} on ${planEntry.name}). Upgrade your plan to continue.`,
+          },
+          HttpStatus.TOO_MANY_REQUESTS
+        );
+      }
+
+      return {
+        planId,
+        aiUsageCount: latest.aiUsageCount,
+        aiUsageLimit: planEntry.aiUsageLimit,
+        aiUsageMonth: latest.aiUsageMonth,
+      };
+    });
   }
 }
 
@@ -163,6 +259,13 @@ export class AdvisorController {
   @Roles(UserRole.BUSINESS)
   async getBusinessGuidance(@CurrentUser() user: SafeUserEntity) {
     return this.advisorService.getBusinessContextGuidance(user);
+  }
+
+  @Post('usage')
+  @UseGuards(CsrfGuard)
+  @Roles(UserRole.BUSINESS)
+  async consumeUsage(@CurrentUser() user: SafeUserEntity) {
+    return this.advisorService.consumeUsage(user);
   }
 }
 

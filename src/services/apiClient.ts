@@ -6,6 +6,7 @@ import type {
   AdminStats,
   AdminUserSummary,
   AdvisorGuidanceResponse,
+  AdvisorUsageConsumeResponse,
   BusinessAnalyticsSummary,
   BusinessBillingSummary,
   BusinessMasterPlanData,
@@ -793,6 +794,12 @@ export const apiClient = {
 
   getAdvisorGuidance(): Promise<AdvisorGuidanceResponse> {
     return requestJson('/advisor/guidance');
+  },
+
+  consumeAdvisorUsage(): Promise<AdvisorUsageConsumeResponse> {
+    return requestJson('/advisor/usage', {
+      method: 'POST',
+    });
   },
 
   // Billing & Plans
